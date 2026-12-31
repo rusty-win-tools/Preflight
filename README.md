@@ -81,6 +81,23 @@ Removing a workset never removes source files.
 
 From Hub or a shortcut, `Preflight.exe --handoff "C:\Example\Slides.pptx"` uses the same import flow as a drop. Inspect one document or project folder. No files are collected or repaired on opening.
 
+## WinUI 3 preview
+
+The optional WinUI 3 interface uses a local Rust engine. It stores its own settings
+and Worksets under `%LOCALAPPDATA%\Rusty\Preflight.WinUI`. The release downloads
+still use the original interface; some features and shortcuts differ.
+
+From the repository root, with the .NET 10 SDK, Windows App Runtime 2, stable Rust
+for MSVC, Visual C++ tools and the Windows SDK:
+
+```powershell
+dotnet build .\winui\RustyPreflight.csproj -c Release -r win-x64
+cargo test --locked --release --manifest-path .\winui\engine\Cargo.toml
+```
+
+Open `RustyPreflight.exe` in the build output. Keep `rusty-preflight-engine.exe` and
+the other output files beside it. Press **Ctrl+Alt+J** for Worksets and help.
+
 ## Build
 
 Use stable Rust MSVC, Visual Studio C++ build tools and the Windows SDK. From this directory run `cargo test --locked` and `.\release.ps1 -Architecture x64` or `.\release.ps1 -Architecture arm64`. Install the corresponding Rust target and MSVC libraries for cross-builds. Native artifacts are written to `dist`.
