@@ -68,6 +68,13 @@ Safety limits include 30,000 project entries, 64 folder levels, 512 documents, 2
 - If collection stops, verify available disk space, rescan changed sources and check for conflicting replacements. Choose a separate local destination. Revisit any remaining findings before presenting.
 - If a link still fails in Office, use its relationship ID and source part to locate the item. Reinsert it through the authoring application. Verify actual playback on the target PC.
 
+## App updates
+
+**App updates > Check for updates** compares this copy with the latest stable release on GitHub.
+Turn on **Check automatically** for daily checks while the app is open and an in-app notice for each new version.
+Checks are optional and off by default. They request only this app's public release address, never upload
+your files or install anything. Check preferences and results are saved locally.
+
 ## Worksets and offline guide
 
 Open **Worksets** from the sidebar or press **Ctrl+Alt+J**. Search page names,
