@@ -10,14 +10,30 @@ namespace RustyPreview;
 
 public sealed partial class MainWindow
 {
-    private readonly List<(Grid Bar, TextBlock Status)> inspectionBars = [];
+    private readonly List<(Grid Bar, TextBlock Status, ProgressBar Progress)> inspectionBars = [];
     private bool inspecting;
 
-    private static StackPanel Actions(params UIElement[] children)
+    private static TextBlock Hint(string text)
     {
-        var panel = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-        foreach (var child in children) panel.Children.Add(child);
-        return panel;
+        var hint = Caption(text);
+        hint.TextWrapping = TextWrapping.Wrap;
+        hint.TextTrimming = TextTrimming.None;
+        return hint;
+    }
+
+    private static TextBlock Section(string text)
+    {
+        var title = Heading(text);
+        title.TextWrapping = TextWrapping.Wrap;
+        title.TextTrimming = TextTrimming.None;
+        return title;
+    }
+
+    private static CheckBox Option(string text)
+    {
+        var option = new CheckBox { Content = new TextBlock { Text = text, TextWrapping = TextWrapping.Wrap } };
+        AutomationProperties.SetName(option, text);
+        return option;
     }
 
     private static TextBlock Detail(string text) =>
@@ -32,21 +48,38 @@ public sealed partial class MainWindow
         return $"{value:N1} {units[i]}";
     }
 
-    private Grid InspectionPage(FrameworkElement body)
+    private Grid InspectionPage(FrameworkElement body, FrameworkElement? tools = null, FrameworkElement? footer = null)
     {
-        var message = Caption("");
-        message.VerticalAlignment = VerticalAlignment.Center;
-        var cancel = ActionButton("Cancel", async () => await CallAsync(new { op = "cancel" }));
-        var bar = Row(new ProgressRing { Width = 25, Height = 25, IsActive = true }, message, cancel);
+        var message = RustyUi.Cell("", muted: true);
+        var progress = new ProgressBar();
+        AutomationProperties.SetName(progress, "Inspection or collection progress");
+        var cancel = ActionButton("Cancel (Esc)", async () => await CallAsync(new { op = "cancel" }));
+        var bar = Row(new ProgressRing { Width = 25, Height = 25, IsActive = true },
+            new StackPanel { Spacing = 5, VerticalAlignment = VerticalAlignment.Center, Children = { message, progress } }, cancel);
         bar.Visibility = Visibility.Collapsed;
-        inspectionBars.Add((bar, message));
-        var page = new Grid { RowSpacing = 8 };
+        bar.Margin = new(0, 0, 10, 10);
+        inspectionBars.Add((bar, message, progress));
+        var page = new Grid();
         page.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        if (tools != null)
+        {
+            tools.Margin = new Thickness(0, 0, 10, 10);
+            page.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            Grid.SetRow(tools, 1);
+            page.Children.Add(tools);
+        }
         page.RowDefinitions.Add(new RowDefinition());
         var scroll = new ScrollViewer { Content = body, Padding = new(0, 0, 10, 0) };
-        Grid.SetRow(scroll, 1);
+        Grid.SetRow(scroll, page.RowDefinitions.Count - 1);
         page.Children.Add(bar);
         page.Children.Add(scroll);
+        if (footer != null)
+        {
+            footer.Margin = new Thickness(0, 10, 10, 0);
+            Grid.SetRow(footer, page.RowDefinitions.Count);
+            page.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            page.Children.Add(footer);
+        }
         return page;
     }
 
@@ -57,9 +90,10 @@ public sealed partial class MainWindow
         try
         {
             await CallAsync(request);
-            foreach (var (bar, text) in inspectionBars)
+            foreach (var (bar, text, progress) in inspectionBars)
             {
                 text.Text = title;
+                progress.Visibility = Visibility.Collapsed;
                 bar.Visibility = Visibility.Visible;
             }
             while (true)
@@ -67,25 +101,61 @@ public sealed partial class MainWindow
                 await Task.Delay(165);
                 var status = await CallAsync(new { op = "poll" });
                 if (!status.GetProperty("busy").GetBoolean()) return status;
-                string count = $"{status.GetProperty("done")}";
-                if (status.GetProperty("total").GetInt32() > 0) count += $" / {status.GetProperty("total")}";
-                foreach (var (_, text) in inspectionBars)
+                int done = status.GetProperty("done").GetInt32(), total = status.GetProperty("total").GetInt32();
+                string count = total == 0 ? $"{done:N0}" : $"{done:N0} / {total:N0}";
+                foreach (var (_, text, progress) in inspectionBars)
+                {
                     text.Text = $"{title}  ·  {count}  ·  {Bytes(status.GetProperty("bytes"))} processed  ·  {status.GetProperty("path")}";
+                    progress.Visibility = ShowIf(total > 0);
+                    if (total > 0) progress.Value = Math.Clamp(100d * done / total, 0, 100);
+                }
             }
         }
         finally
         {
             inspecting = false;
-            foreach (var (bar, _) in inspectionBars) bar.Visibility = Visibility.Collapsed;
+            foreach (var (bar, _, _) in inspectionBars) bar.Visibility = Visibility.Collapsed;
         }
     }
 
-    private StackPanel Pages(int page, bool more, Func<int, Task> load)
+    private FrameworkElement Pages(int page, int count, int pageSize, bool more, Func<int, Task> load)
     {
-        var buttons = Actions();
-        if (page > 0) buttons.Children.Add(ActionButton("Previous", () => load(page - 1)));
-        if (more) buttons.Children.Add(ActionButton("Next", () => load(page + 1)));
-        return buttons;
+        var previous = ActionButton("Previous", () => load(page - 1));
+        var next = ActionButton("Next", () => load(page + 1));
+        previous.IsEnabled = page > 0;
+        next.IsEnabled = more;
+        var range = Caption($"Page {page + 1:N0} of {(count + pageSize - 1) / pageSize:N0}");
+        range.Margin = new(4, 8, 4, 0);
+        return RustyUi.Toolbar(previous, range, next);
+    }
+
+    private static Grid Totals(string label, int count) =>
+        RustyUi.Cells((Hint(label), 2.5), (RustyUi.Cell($"{count:N0}", true), 1));
+
+    private static Grid DocumentLine(FrameworkElement name, string links, string fonts, string media,
+        FrameworkElement action, bool header = false)
+    {
+        var values = RustyUi.Cells((RustyUi.Cell(links, true, header), 1),
+            (RustyUi.Cell(fonts, true, header), 1), (RustyUi.Cell(media, true, header), 1), (action, 1.95));
+        var row = RustyUi.Pair(name, values, 556, .92);
+        row.Padding = new Thickness(8, 6, 8, 6);
+        return row;
+    }
+
+    private static Grid CollectionLine(FrameworkElement path, string size, string links, string embedded, bool header = false)
+    {
+        var values = RustyUi.Cells((RustyUi.Cell(size, true, header), 1.5),
+            (RustyUi.Cell(links, true, header), 1), (RustyUi.Cell(embedded, true, header), 1.25));
+        var row = RustyUi.Pair(path, values, 550, 1.2);
+        row.Padding = new Thickness(8, 7, 8, 7);
+        return row;
+    }
+
+    private static Border TableHeader(Grid row)
+    {
+        var header = RustyUi.Inset(row);
+        header.Padding = new Thickness(0);
+        return header;
     }
 
     private void BuildPages()
@@ -100,21 +170,42 @@ public sealed partial class MainWindow
         var repairs = new StackPanel { Spacing = 10 };
         var replacements = new StackPanel { Spacing = 8 };
         var collection = new StackPanel { Spacing = 10 };
+        var collectionTools = new StackPanel();
+        var planSummary = new StackPanel { Spacing = 6 };
+        var chooseDestination = new ContentControl { IsEnabled = false, VerticalAlignment = VerticalAlignment.Center };
         var output = new StackPanel { Spacing = 8 };
         var report = new StackPanel { Spacing = 10 };
+        var reportTools = new StackPanel();
+        var reportSummary = new StackPanel { Spacing = 6 };
         var docs = new StackPanel { Spacing = 8 };
         var saved = new StackPanel { Spacing = 6 };
-        var name = new TextBox { Header = "New report name without extension", Text = "Preflight report", MaxLength = 100 };
+        var name = new TextBox { Header = "Report name (without extension)", Text = "Preflight report", MaxLength = 100 };
         var query = new TextBox { PlaceholderText = "Document, link, part or advice", MaxLength = 512 };
         var severity = new ComboBox { ItemsSource = new[] { "All", "Blocker", "Review", "Ready" }, SelectedIndex = 0, Width = 142 };
         var repairKinds = new ComboBox { ItemsSource = new[] { "Repairable", "Matches", "Queued" }, SelectedIndex = 0, Width = 142 };
         var repairQuery = new TextBox { PlaceholderText = "Filter replacements", MaxLength = 512 };
         var fileQuery = new TextBox { PlaceholderText = "Filter source and destination paths", MaxLength = 512 };
         var docQuery = new TextBox { PlaceholderText = "Search document paths", MaxLength = 512 };
-        var include = new CheckBox { Content = "Include unlinked supported media and documents" };
-        var accepted = new CheckBox { Content = "I reviewed the files and replacements and will test the copy." };
-        var findingStatus = Detail("");
-        var repairStatus = Detail("");
+        var include = Option("Include unlinked supported media and documents");
+        var accepted = Option("I reviewed the files and replacements and will test the copy.");
+        var scope = Card(RustyUi.Pair(planSummary, new StackPanel { Spacing = 7, Children = {
+            Section("Portable project"),
+            Hint("Copy resident documents, available dependencies and queued replacements into a new Project folder. No files are changed in the original."),
+            include, ActionButton("Inspect queued repairs", () => ShowRepairs(2))
+        }}, 650));
+        var approval = RustyUi.Inset(RustyUi.Pair(accepted, chooseDestination, 554, 1.9));
+        var saveReport = Card(RustyUi.Pair(reportSummary, new StackPanel { Spacing = 8, Children = {
+            name, RustyUi.Toolbar(ActionButton("Save text", () => Export(false), true),
+                ActionButton("Save JSON", () => Export(true))),
+            Hint("Exports include every finding, not just the documents matching your search."), saved
+        }}, 652));
+        var findingStatus = RustyUi.Cell("", muted: true);
+        var repairStatus = RustyUi.Cell("", muted: true);
+        foreach (var status in new[] { findingStatus, repairStatus })
+        {
+            status.IsTextSelectionEnabled = true;
+            AutomationProperties.SetLiveSetting(status, Microsoft.UI.Xaml.Automation.Peers.AutomationLiveSetting.Polite);
+        }
         AutomationProperties.SetName(query, "Search findings");
         AutomationProperties.SetName(severity, "Finding severity");
         AutomationProperties.SetName(repairQuery, "Search replacements");
@@ -191,50 +282,82 @@ public sealed partial class MainWindow
         {
             var after = last.GetProperty("copy");
             var original = source ?? throw new InvalidOperationException("Inspect the original first.");
-            string Comparison(string field) => $"{original.GetProperty(field)} → {after.GetProperty(field)}";
-            var body = new StackPanel { Spacing = 8, Children = {
+            Grid Comparison(string label, string field) => RustyUi.Cells((Hint(label), 1.55),
+                (RustyUi.Cell($"{original.GetProperty(field).GetInt32():N0}", true), 1),
+                (RustyUi.Cell($"{after.GetProperty(field).GetInt32():N0}", true), 1));
+            var summary = new StackPanel { Spacing = 8, Children = {
                 Heading("Last verified collection"),
                 Detail(last.GetProperty("folder").GetString()!),
-                Label($"{last.GetProperty("files")} files  ·  {last.GetProperty("repairs")} replacements"),
-                Detail($"Original → copy: {Comparison("blockers")} blockers, {Comparison("review")} to review, {Comparison("ready")} ready checks, {Comparison("excluded")} excluded."),
-                Detail("This is the rescan at collection time. Skipped items can disappear from the copy. Read Original findings.txt and Portable findings.txt before sharing."),
-                Actions(ActionButton("Original findings", () => ShowFindings(false)), ActionButton("Copy findings", () => ShowFindings(true)), ActionButton("Show folder", ShowFolder)),
-                ActionButton("Inspect copied Project as a new source…", async () =>
+                Hint($"{last.GetProperty("files")} files  ·  {last.GetProperty("repairs")} replacements"),
+                RustyUi.Toolbar(ActionButton("Show folder", ShowFolder), ActionButton("Inspect copy as new source…", async () =>
                 {
                     if (await ConfirmAsync("Work on the copy?", "Replace the current inspection with a fresh scan of the copied Project folder? Neither project will be changed.", "Inspect copy"))
                         await InspectInputs([after.GetProperty("input").GetString()!]);
-                })
+                }))
             }};
-            return Card(body);
+            var totals = new StackPanel { Spacing = 6, Children = {
+                RustyUi.Cells((Caption("Checks"), 1.55), (RustyUi.Cell("Original", true, true), 1), (RustyUi.Cell("Copy", true, true), 1)),
+                Comparison("Blockers", "blockers"), Comparison("To review", "review"),
+                Comparison("Ready checks", "ready"), Comparison("Excluded", "excluded"),
+                RustyUi.Toolbar(ActionButton("Original findings", () => ShowFindings(false)), ActionButton("Copy findings", () => ShowFindings(true)))
+            }};
+            return Card(new StackPanel { Spacing = 10, Children = {
+                RustyUi.Pair(summary, totals, 716, 1.1),
+                Hint("This rescan reflects collection time. Skipped items may be absent from the copy. Read Original findings.txt and Portable findings.txt before sharing.")
+            }});
         }
 
         Task Overview()
         {
             overview.Children.Clear();
-            overview.Children.Add(Card(new StackPanel { Spacing = 8, Children = {
-                Heading("Prepare for offline use"),
-                Detail("Drop one Office, Markdown or HTML file or local project folder here. Check links, cloud placeholders, media and installed fonts. No macros run and links are never contacted.")
-            }}));
             if (source is not JsonElement data)
             {
-                overview.Children.Add(Heading("No inspection yet"));
-                overview.Children.Add(Detail("Open a file to check its direct dependencies. For suggestions and subfolders, choose a project folder rather than a drive."));
+                overview.Children.Add(RustyUi.Empty("\uE8B7", "Drop a document or local project folder here",
+                    "Check Office, Markdown or HTML content for broken links, cloud placeholders, media and missing fonts. No macros run and links are never contacted."));
+                overview.Children.Add(RustyUi.Pair(
+                    new StackPanel { Spacing = 5, Children = { Heading("One file · Ctrl+O"), Hint("Check direct dependencies within the document’s folder tree.") } },
+                    new StackPanel { Spacing = 5, Children = { Heading("Project folder · Ctrl+Shift+O"), Hint("Scan subfolders for supported documents and possible replacements. Choose a project rather than an entire drive.") } }, 625));
                 return Task.CompletedTask;
             }
-            overview.Children.Add(Detail(data.GetProperty("input").GetString()!));
-            overview.Children.Add(Label($"{data.GetProperty("entries")} entries  ·  {data.GetProperty("documents").GetArrayLength()} documents  ·  {data.GetProperty("excluded")} excluded"));
-            overview.Children.Add(Actions(
-                ActionButton($"{data.GetProperty("blockers")} blockers", () => ShowFindings(false, 1), true),
-                ActionButton($"{data.GetProperty("review")} to review", () => ShowFindings(false, 2)),
-                ActionButton($"{data.GetProperty("ready")} ready checks", () => ShowFindings(false, 3))));
-            overview.Children.Add(Card(new StackPanel { Spacing = 8, Children = {
-                Heading("Portable copy"),
-                Detail($"{data.GetProperty("required")} required local files  ·  {data.GetProperty("assets")} available assets  ·  {queued} replacements queued"),
-                Actions(ActionButton("Review repairs", () => ShowRepairs()), ActionButton("Plan collection", () => { GoTo(3); return Task.CompletedTask; }))
-            }}));
-            overview.Children.Add(ActionButton("Rescan original", () => Scan(false, true)));
+            Button CheckLink(string label, string key, int level)
+            {
+                int count = data.GetProperty(key).GetInt32();
+                var button = ActionButton(label, () => ShowFindings(false, level), level == 1 && count > 0);
+                button.HorizontalAlignment = button.HorizontalContentAlignment = HorizontalAlignment.Stretch;
+                button.Content = Row(new FontIcon { FontSize = 15, Glyph = level switch
+                    { 1 => "\uEA39", 2 => "\uE7BA", _ => "\uE73E" } },
+                    RustyUi.Cells((RustyUi.Cell(label), 2), (RustyUi.Cell($"{count:N0}", true), 1)),
+                    new FontIcon { Glyph = "\uE76C", FontSize = 11 });
+                AutomationProperties.SetName(button, $"View {count:N0} {label.ToLowerInvariant()}");
+                return button;
+            }
+            var original = Card(new StackPanel { Spacing = 7, Children = {
+                Heading(data.GetProperty("folder").GetBoolean() ? "Original project" : "Original document"),
+                Detail(data.GetProperty("input").GetString()!),
+                Totals("Entries", data.GetProperty("entries").GetInt32()),
+                Totals("Documents", data.GetProperty("documents").GetArrayLength()),
+                Totals("Excluded", data.GetProperty("excluded").GetInt32()),
+                RustyUi.Toolbar(ActionButton("Rescan original", () => Scan(false, true)),
+                    ActionButton("View report", () => { copy = false; GoTo(4); return Task.CompletedTask; }))
+            }});
+            var checks = Card(new StackPanel { Spacing = 7, Children = {
+                Heading("Dependency checks"),
+                CheckLink("Blockers", "blockers", 1), CheckLink("To review", "review", 2), CheckLink("Ready checks", "ready", 3),
+                Hint("A ready check applies to one dependency, not the entire project. Rehearse on the destination PC.")
+            }});
             if (receipt is JsonElement last) overview.Children.Add(CollectionSummary(last));
-            overview.Children.Add(Detail("A ready check is evidence for one dependency, not a playback guarantee. Rehearse on the destination PC."));
+            overview.Children.Add(RustyUi.Pair(original, checks, 690, 1.14));
+            var collectionCounts = new StackPanel { Spacing = 5, Children = {
+                Totals("Required local files", data.GetProperty("required").GetInt32()),
+                Totals("Available assets", data.GetProperty("assets").GetInt32()),
+                Totals("Queued replacements", queued)
+            }};
+            var prepare = new StackPanel { Spacing = 8, Children = {
+                Heading("Portable copy"),
+                RustyUi.Toolbar(ActionButton("Review repairs", () => ShowRepairs()),
+                    ActionButton("Plan collection", () => { GoTo(3); return Task.CompletedTask; }, true))
+            }};
+            overview.Children.Add(Card(RustyUi.Pair(prepare, collectionCounts, 660, 1.14)));
             return Task.CompletedTask;
         }
 
@@ -257,6 +380,12 @@ public sealed partial class MainWindow
             else if (hostIndex is 1 or 2) await LoadFindings(repairing == (hostIndex == 2) ? page : 0, hostIndex == 2);
         }
 
+        void BeforeInspection(StackPanel panel, string next)
+        {
+            panel.Children.Add(RustyUi.Empty("\uE9D5", inspecting ? "Inspection in progress" : "Inspect a document or project first", next));
+            panel.Children.Add(ActionButton("Go to overview", () => { GoTo(0); return Task.CompletedTask; }));
+        }
+
         async Task LoadFindings(int page, bool repairing = false)
         {
             int view = ++searchVersion;
@@ -269,7 +398,9 @@ public sealed partial class MainWindow
             shown.Children.Clear();
             if (source == null || inspecting)
             {
-                target.Text = "Finish an inspection to see its findings.";
+                target.Text = "";
+                BeforeInspection(shown, repairing ? "Review suggested replacements and queue changes for a new copy."
+                    : "Findings include each dependency’s source, location, target and suggested action.");
                 return;
             }
             var result = await CallAsync(new { op = "findings", copy = useCopy, page, level, query = filter.Text });
@@ -277,64 +408,96 @@ public sealed partial class MainWindow
             ulong version = result.GetProperty("revision").GetUInt64();
             page = result.GetProperty("page").GetInt32();
             var data = useCopy ? Viewed() : source.Value;
-            target.Text = $"{(useCopy ? "Verified copy" : "Original")}  ·  {data.GetProperty("title")}  ·  {result.GetProperty("count")} matches  ·  Page {page + 1}";
+            int count = result.GetProperty("count").GetInt32();
+            target.Text = $"{(useCopy ? "Verified copy" : "Original")}  ·  {count:N0} matches  ·  {data.GetProperty("title")}";
             if (useCopy) shown.Children.Add(ActionButton("Return to original findings", () => ShowFindings(false)));
-            else if (queued != 0)
-                shown.Children.Add(Actions(ActionButton($"View {queued} queued", () => ShowRepairs(2)),
-                    ActionButton("Clear queue", async () =>
+            else if (repairing || queued > 0)
+            {
+                var controls = RustyUi.Toolbar();
+                if (repairing && level != "Matches") controls.Children.Add(ActionButton("Review matches", () => ShowRepairs(1)));
+                if (level != "Queued") controls.Children.Add(ActionButton($"View {queued:N0} queued", () => ShowRepairs(2)));
+                if (queued > 0)
+                    controls.Children.Add(ActionButton("Clear queue", async () =>
                     {
                         if (await ConfirmAsync("Clear all replacements?", "No files will be changed.", "Clear queue"))
                             await Change(new { op = "remove", revision = version }, 0, repairing);
-                    })));
+                    }));
+                shown.Children.Add(controls);
+            }
             var items = result.GetProperty("rows").EnumerateArray().ToArray();
-            if (items.Length == 0) shown.Children.Add(Caption(repairing ? "No matching replacements. Review manual steps in Findings." : "No findings match this filter."));
+            if (items.Length == 0)
+            {
+                shown.Children.Add(RustyUi.Empty(repairing ? "\uE90F" : "\uE721",
+                    repairing ? "No matching replacements" : "No matching findings", repairing
+                        ? "Change the repair filter or review manual steps in Findings."
+                        : "Try a shorter search or select All to include every severity."));
+                if (repairing) shown.Children.Add(ActionButton("View original findings", () => ShowFindings(false)));
+                else if (level != "All" || query.Text.Length > 0)
+                    shown.Children.Add(ActionButton("Reset filters", () => ShowFindings(useCopy)));
+                return;
+            }
+            FrameworkElement Pager() => Pages(page, count, 25, result.GetProperty("more").GetBoolean(), index => LoadFindings(index, repairing));
+            if (count > 25) shown.Children.Add(Pager());
             foreach (var row in items)
             {
                 int index = row.GetProperty("index").GetInt32();
                 var finding = row.GetProperty("finding");
-                var content = new StackPanel { Spacing = 6 };
-                content.Children.Add(Label($"{finding.GetProperty("severity")}  ·  {finding.GetProperty("category")}"));
-                content.Children.Add(Detail($"{finding.GetProperty("source")}  ·  {finding.GetProperty("location")}\n{finding.GetProperty("target")}"));
-                content.Children.Add(Detail(finding.GetProperty("advice").GetString()!));
-                content.Children.Add(ActionButton("Copy details", () =>
+                var copyDetails = ActionButton("Copy details", () =>
                 {
                     var package = new DataPackage();
                     package.SetText(row.GetProperty("details").GetString()!);
                     Clipboard.SetContent(package);
                     Notify("Finding copied to the clipboard.");
                     return Task.CompletedTask;
-                }));
+                });
+                AutomationProperties.SetName(copyDetails, $"Copy {finding.GetProperty("category")} details for {finding.GetProperty("source")}");
+                var heading = Row(RustyUi.Badge(finding.GetProperty("severity").ToString()),
+                    Section(finding.GetProperty("category").ToString()), copyDetails);
+                var evidence = new StackPanel { Spacing = 4, Children = { Detail(finding.GetProperty("source").ToString()) } };
+                if (finding.GetProperty("location").GetString() is { Length: > 0 } location)
+                {
+                    var origin = Hint(location);
+                    origin.IsTextSelectionEnabled = true;
+                    evidence.Children.Add(origin);
+                }
+                if (finding.GetProperty("target").GetString() is { Length: > 0 } resource)
+                    evidence.Children.Add(Detail($"Target: {resource}"));
+                var resolution = new StackPanel { Spacing = 7, Children = { Detail(finding.GetProperty("advice").GetString()!) } };
                 var repair = row.GetProperty("repair").GetString()!;
                 if (repair.Length != 0)
                 {
-                    content.Children.Add(Caption(repair switch
+                    resolution.Children.Add(Hint(repair switch
                     {
                         "Relink a local copy" => "The new package will link to a relative file beside the copied document.",
                         "Embed replacement" => "Choose the same extension. Codec support is not verified.",
                         _ => "The missing relative path will be supplied in the copy. The document is unchanged."
                     }));
-                    var buttons = Actions(ActionButton(repair + "…", async () =>
+                    var choose = ActionButton(repair + "…", async () =>
                     {
                         if (await OpenFileAsync() is string path)
                             await Change(new { op = "queue", revision = version, index, path }, page, repairing);
-                    }));
+                    });
+                    AutomationProperties.SetName(choose, $"{repair} for {finding.GetProperty("target")}");
+                    var buttons = RustyUi.Toolbar(choose);
                     if (row.GetProperty("queued").GetString() is string replacement)
                     {
-                        content.Children.Add(Detail($"Queued: {replacement}"));
-                        buttons.Children.Add(ActionButton("Remove", () => Change(new { op = "remove", revision = version, index }, page, repairing)));
+                        resolution.Children.Add(RustyUi.Inset(Detail($"Queued: {replacement}")));
+                        buttons.Children.Add(ActionButton("Remove from queue", () => Change(new { op = "remove", revision = version, index }, page, repairing)));
                     }
                     else if (row.GetProperty("hint").GetString() is string hint)
                     {
-                        content.Children.Add(Detail($"Possible match: {hint}"));
+                        resolution.Children.Add(RustyUi.Inset(Detail($"Possible match: {hint}")));
                         buttons.Children.Add(ActionButton("Use match", async () =>
                         {
                             if (await ConfirmAsync("Queue this match?", $"{hint}\n\nFor: {finding.GetProperty("target")}\nNames alone don’t guarantee a match. Only a new copy is affected.", "Queue"))
                                 await Change(new { op = "queue", revision = version, index }, page, repairing);
                         }));
                     }
-                    content.Children.Add(buttons);
+                    resolution.Children.Add(buttons);
                 }
-                shown.Children.Add(Card(content));
+                shown.Children.Add(Card(new StackPanel { Spacing = 8, Children = {
+                    heading, RustyUi.Pair(evidence, resolution, 740, .9)
+                }}));
             }
             if (repairing && level == "Matches" && items.Length != 0)
             {
@@ -346,25 +509,48 @@ public sealed partial class MainWindow
                     await Change(new { op = "queue_matches", revision = version, indices, reviewed = true }, page, true);
                 }, true));
             }
-            shown.Children.Add(Pages(page, result.GetProperty("more").GetBoolean(), index => LoadFindings(index, repairing)));
+            if (count > 25) shown.Children.Add(Pager());
         }
 
         async Task Plan(int page)
         {
             int view = ++planVersion;
+            planSummary.Children.Clear();
+            chooseDestination.Content = null;
+            approval.Visibility = Visibility.Collapsed;
+            scope.Visibility = collectionTools.Visibility = ShowIf(source != null && !inspecting);
             output.Children.Clear();
-            if (source == null || inspecting) { output.Children.Add(Detail("Inspect a project before planning a collection.")); return; }
+            if (source == null || inspecting)
+            {
+                BeforeInspection(output, "Review the paths and queued replacements before creating a separate portable folder.");
+                return;
+            }
             include.Visibility = ShowIf(source.Value.GetProperty("folder").GetBoolean());
             bool all = include.IsChecked == true;
-            var data = await CallAsync(new { op = "plan", page, all, query = fileQuery.Text });
+            var status = Hint("Checking file paths and replacements…");
+            planSummary.Children.Add(status);
+            JsonElement data;
+            try { data = await CallAsync(new { op = "plan", page, all, query = fileQuery.Text }); }
+            catch
+            {
+                status.Text = "The collection could not be prepared. Check the queue and try again.";
+                throw;
+            }
             if (view != planVersion) return;
             page = data.GetProperty("page").GetInt32();
-            string totals = $"{data.GetProperty("count")} files  ·  {Bytes(data.GetProperty("bytes"))} input  ·  {data.GetProperty("repairs")} replacements";
+            int count = data.GetProperty("count").GetInt32();
+            int matching = data.GetProperty("matches").GetInt32();
+            int repairs = data.GetProperty("repairs").GetInt32();
+            string volume = Bytes(data.GetProperty("bytes"));
+            string totals = $"{count:N0} files  ·  {volume} input  ·  {repairs:N0} replacements";
             ulong version = data.GetProperty("revision").GetUInt64();
-            output.Children.Add(Heading(totals));
-            output.Children.Add(Detail($"{data.GetProperty("pending")} blockers without queued replacements  ·  {data.GetProperty("excluded")} excluded entries. Font files and online content are not downloaded."));
-            output.Children.Add(accepted);
-            output.Children.Add(ActionButton("Choose destination…", async () =>
+            planSummary.Children.Clear();
+            planSummary.Children.Add(Section($"{count:N0} files  ·  {volume} input"));
+            planSummary.Children.Add(Totals("Queued replacements", repairs));
+            planSummary.Children.Add(Totals("Blockers without replacements", data.GetProperty("pending").GetInt32()));
+            planSummary.Children.Add(Totals("Excluded entries", data.GetProperty("excluded").GetInt32()));
+            planSummary.Children.Add(Hint("Font files and online content are not downloaded. Review both reports and test offline before sharing."));
+            chooseDestination.Content = ActionButton("Choose destination…", async () =>
             {
                 if (Active() || accepted.IsChecked != true || all != (include.IsChecked == true) || revision != version || view != planVersion)
                     throw new InvalidOperationException("Review and acknowledge the current plan first.");
@@ -385,17 +571,33 @@ public sealed partial class MainWindow
                 receipt = result.GetProperty("receipt");
                 edited = false;
                 GoTo(0);
-            }, true));
-            output.Children.Add(Caption($"Showing {data.GetProperty("matches")} matching files  ·  Page {page + 1}. Search does not change the collection."));
+            }, true);
+            chooseDestination.IsEnabled = accepted.IsChecked == true;
+            approval.Visibility = Visibility.Visible;
+            output.Children.Add(Hint($"{matching:N0} of {count:N0} files  ·  Search does not change the collection."));
+            if (matching == 0)
+            {
+                output.Children.Add(RustyUi.Empty("\uE721", "No matching files",
+                    "Try another source or destination path. Only the list is filtered, not the collection."));
+                if (fileQuery.Text.Length > 0)
+                    output.Children.Add(ActionButton("Clear filter", () => { fileQuery.Text = ""; return Plan(0); }));
+                return;
+            }
+            FrameworkElement Pager() => Pages(page, matching, 32, data.GetProperty("more").GetBoolean(), Plan);
+            if (matching > 32) output.Children.Add(Pager());
+            var files = new StackPanel { Spacing = 4, Children = {
+                TableHeader(CollectionLine(Caption("Destination and source"), "Input size", "Relinks", "Embedded", true))
+            }};
             foreach (var entry in data.GetProperty("files").EnumerateArray())
             {
-                var panel = new StackPanel { Spacing = 5 };
-                panel.Children.Add(Detail(entry.GetProperty("target").GetString()!));
-                panel.Children.Add(Caption($"{Bytes(entry.GetProperty("bytes"))}  ·  {entry.GetProperty("links")} relinks  ·  {entry.GetProperty("embedded")} embedded replacements"));
-                panel.Children.Add(Detail($"From: {entry.GetProperty("source")}"));
-                output.Children.Add(Card(panel));
+                var path = Hint($"From: {entry.GetProperty("source")}");
+                path.IsTextSelectionEnabled = true;
+                var paths = new StackPanel { Spacing = 3, Children = { Detail(entry.GetProperty("target").GetString()!), path } };
+                files.Children.Add(CollectionLine(paths, Bytes(entry.GetProperty("bytes")),
+                    $"{entry.GetProperty("links").GetInt32():N0}", $"{entry.GetProperty("embedded").GetInt32():N0}"));
             }
-            output.Children.Add(Pages(page, data.GetProperty("more").GetBoolean(), Plan));
+            output.Children.Add(Card(files));
+            if (matching > 32) output.Children.Add(Pager());
         }
 
         async Task Export(bool json)
@@ -432,27 +634,57 @@ public sealed partial class MainWindow
 
         Task Documents(int page)
         {
+            reportSummary.Children.Clear();
             docs.Children.Clear();
-            if (source == null) { docs.Children.Add(Detail("Inspect a project to view document totals.")); return Task.CompletedTask; }
+            saveReport.Visibility = reportTools.Visibility = ShowIf(source != null);
+            if (source == null)
+            {
+                BeforeInspection(docs, "Explore document totals and save findings as a text or JSON report.");
+                return Task.CompletedTask;
+            }
             var data = Viewed();
-            docs.Children.Add(Heading($"{(copy ? "Verified copy" : "Original")}  ·  {data.GetProperty("title")}"));
-            if (receipt.HasValue) docs.Children.Add(ActionButton(copy ? "View original report" : "View copy report", () => { copy = !copy; return Documents(0); }));
+            reportSummary.Children.Add(Section($"{(copy ? "Verified copy" : "Original")}  ·  {data.GetProperty("title")}"));
+            var address = Hint(data.GetProperty("input").GetString()!);
+            address.IsTextSelectionEnabled = true;
+            reportSummary.Children.Add(address);
             var all = data.GetProperty("documents").EnumerateArray().ToArray();
             int Total(string field) => all.Sum(item => item.GetProperty(field).GetInt32());
-            docs.Children.Add(Detail($"{Total("links")} external references  ·  {Total("fonts")} font references  ·  {Total("media")} embedded media"));
+            reportSummary.Children.Add(Totals("External references", Total("links")));
+            reportSummary.Children.Add(Totals("Font references", Total("fonts")));
+            reportSummary.Children.Add(Totals("Embedded media", Total("media")));
+            if (receipt.HasValue)
+                reportSummary.Children.Add(ActionButton(copy ? "View original report" : "View copy report", () => { copy = !copy; return Documents(0); }));
             var entries = all.Where(d => d.GetProperty("source").GetString()!.Contains(docQuery.Text.Trim(), StringComparison.OrdinalIgnoreCase)).ToArray();
-            docs.Children.Add(Caption($"{entries.Length} of {all.Length} documents  ·  Exports include every finding, not just matching documents."));
+            if (entries.Length == 0)
+            {
+                docs.Children.Add(RustyUi.Empty("\uE8A5", all.Length == 0 ? "No documents listed" : "No matching documents",
+                    all.Length == 0 ? "View the findings for the full inspection." : "Try part of a document path or clear the search."));
+                docs.Children.Add(all.Length == 0
+                    ? ActionButton("View findings", () => ShowFindings(copy))
+                    : ActionButton("Clear search", () => { docQuery.Text = ""; return Documents(0); }));
+                return Task.CompletedTask;
+            }
+            page = Math.Clamp(page, 0, (entries.Length - 1) / 32);
+            FrameworkElement Pager() => Pages(page, entries.Length, 32, (page + 1) * 32 < entries.Length, Documents);
+            docs.Children.Add(Caption($"{entries.Length:N0} of {all.Length:N0} documents"));
+            if (entries.Length > 32) docs.Children.Add(Pager());
+            var table = new StackPanel { Spacing = 4, Children = {
+                TableHeader(DocumentLine(Caption("Document"), "Links", "Fonts", "Media", Caption("Details"), true))
+            }};
             foreach (var item in entries.Skip(page * 32).Take(32))
             {
                 string file = item.GetProperty("source").GetString()!;
                 bool inspected = item.GetProperty("inspected").GetBoolean();
-                docs.Children.Add(Card(new StackPanel { Spacing = 6, Children = {
-                    Detail(file),
-                    Caption($"{(inspected ? "Inspected" : "Manual check")}  ·  {item.GetProperty("links")} links  ·  {item.GetProperty("fonts")} fonts  ·  {item.GetProperty("media")} embedded media"),
-                    ActionButton("Show findings", () => ShowFindings(copy, 0, file))
-                }}));
+                var document = new StackPanel { Spacing = 3, Children = { Detail(file),
+                    inspected ? Caption("Inspected") : RustyUi.Badge("Manual check")
+                }};
+                var view = ActionButton("Findings", () => ShowFindings(copy, 0, file));
+                AutomationProperties.SetName(view, $"Show findings for {file}");
+                table.Children.Add(DocumentLine(document, $"{item.GetProperty("links").GetInt32():N0}",
+                    $"{item.GetProperty("fonts").GetInt32():N0}", $"{item.GetProperty("media").GetInt32():N0}", view));
             }
-            docs.Children.Add(Pages(page, (page + 1) * 32 < entries.Length, Documents));
+            docs.Children.Add(Card(table));
+            if (entries.Length > 32) docs.Children.Add(Pager());
             return Task.CompletedTask;
         }
 
@@ -479,27 +711,17 @@ public sealed partial class MainWindow
         };
         findings.Children.Add(Row(severity, query, ActionButton("Search", () => LoadFindings(0))));
         findings.Children.Add(findingStatus);
-        findings.Children.Add(matches);
-        repairs.Children.Add(Card(new StackPanel { Spacing = 8, Children = {
-            Heading("Repair queue"),
-            Detail("Check each document and target. File names are only hints. Selecting a file changes the plan, never the original."),
-            Actions(ActionButton("Review matches", () => ShowRepairs(1)), ActionButton("Queued files", () => ShowRepairs(2)))
-        }}));
         repairs.Children.Add(Row(repairKinds, repairQuery, ActionButton("Search", () => LoadFindings(0, true))));
         repairs.Children.Add(repairStatus);
-        repairs.Children.Add(replacements);
+        repairs.Children.Add(Hint("Check each document and target. Names are only hints. Queued files affect the portable copy, not the original."));
         include.Click += async (_, _) => { accepted.IsChecked = false; await GuardAsync(() => Plan(0)); };
-        collection.Children.Add(Card(new StackPanel { Spacing = 6, Children = {
-            Heading("Review a separate travel folder"),
-            Detail("The new Project folder will include resident documents, available dependencies and queued replacements. Review the before and after reports and test offline before sharing."),
-            include, ActionButton("Inspect queued repairs", () => ShowRepairs(2)),
-            Row(new FontIcon { Glyph = "\uE721" }, fileQuery, ActionButton("Filter", () => Plan(0)))
-        }}));
+        accepted.Checked += (_, _) => chooseDestination.IsEnabled = true;
+        accepted.Unchecked += (_, _) => chooseDestination.IsEnabled = false;
+        collectionTools.Children.Add(Row(new FontIcon { Glyph = "\uE721" }, fileQuery, ActionButton("Filter", () => Plan(0))));
+        collection.Children.Add(scope);
         collection.Children.Add(output);
-        report.Children.Add(Card(new StackPanel { Spacing = 8, Children = {
-            name, Actions(ActionButton("Save text", () => Export(false), true), ActionButton("Save JSON", () => Export(true))), saved
-        }}));
-        report.Children.Add(Row(new FontIcon { Glyph = "\uE721" }, docQuery, ActionButton("Search", () => Documents(0))));
+        reportTools.Children.Add(Row(new FontIcon { Glyph = "\uE721" }, docQuery, ActionButton("Search", () => Documents(0))));
+        report.Children.Add(saveReport);
         report.Children.Add(docs);
         var home = InspectionPage(overview);
         home.AllowDrop = true;
@@ -547,11 +769,11 @@ public sealed partial class MainWindow
             AddAccelerator(VirtualKey.Number1 + i, VirtualKeyModifiers.Menu, () => GoTo(index));
         }
         AddPage("Overview", "\uE80F", home, Overview,
-            Actions(ActionButton("Open file", () => Scan(false), true), ActionButton("Project folder", () => Scan(true))));
-        AddPage("Findings", "\uE9D5", InspectionPage(findings), () => LoadFindings(0));
-        AddPage("Repairs", "\uE90F", InspectionPage(repairs), () => { copy = false; return LoadFindings(0, true); },
+            RustyUi.Toolbar(ActionButton("Open file", () => Scan(false), true), ActionButton("Project folder", () => Scan(true))));
+        AddPage("Findings", "\uE9D5", InspectionPage(matches, findings), () => LoadFindings(0));
+        AddPage("Repairs", "\uE90F", InspectionPage(replacements, repairs), () => { copy = false; return LoadFindings(0, true); },
             ActionButton("Plan collection", () => { GoTo(3); return Task.CompletedTask; }, true));
-        AddPage("Collect", "\uE8B7", InspectionPage(collection), () => { copy = false; return Plan(0); });
-        AddPage("Report", "\uE9F9", InspectionPage(report), () => Documents(0));
+        AddPage("Collect", "\uE8B7", InspectionPage(collection, collectionTools, approval), () => { copy = false; return Plan(0); });
+        AddPage("Report", "\uE9F9", InspectionPage(report, reportTools), () => Documents(0));
     }
 }
